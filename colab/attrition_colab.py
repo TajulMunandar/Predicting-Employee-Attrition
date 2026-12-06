@@ -1,0 +1,405 @@
+# %% [markdown]
+# # Kaggle PS S6E12 — Predicting Employee Attrition (Colab, self-contained)
+# Mirrors the local `src/` pipeline: shared Stratified K-Fold, leak-free in-fold target
+# encoding, LightGBM / CatBoost / XGBoost / Tabular ResNet-MLP, honest-CV ensembling.
+# Runtime → Change runtime type → **T4 GPU** recommended (XGBoost, CatBoost, MLP use it).
+# Paste each `# %%` block into its own Colab cell and run top to bottom.
+
+# %% CELL 1 — install + hardware check
+!pip -q install catboost
+!nvidia-smi --query-gpu=name,memory.total --format=csv || echo "no GPU"
+import os
+print("CPU cores:", os.cpu_count())
+
+# %% CELL 2 — get the data (pick ONE option, comment out the others)
+DATA_DIR = "/content/data"
+os.makedirs(DATA_DIR, exist_ok=True)
+
+# Option A: Kaggle API (upload kaggle.json first via the Files panel to /content/kaggle.json)
+# !mkdir -p ~/.kaggle && cp /content/kaggle.json ~/.kaggle/ && chmod 600 ~/.kaggle/kaggle.json
+# !kaggle competitions download -c playground-series-s6e12 -p /content/data && cd /content/data && unzip -o -q '*.zip'
+
+# Option B: Google Drive (put train.csv, test.csv, sample_submission.csv in a Drive folder)
+# from google.colab import drive; drive.mount("/content/drive")
+# !cp "/content/drive/MyDrive/kaggle_s6e12/"*.csv /content/data/
+
+# Option C: manual upload (slow for ~150 MB)
+# from google.colab import files; up = files.upload()
+# for k in up: os.replace(k, f"{DATA_DIR}/{k}")
+
+print(os.listdir(DATA_DIR))
+
+# %% CELL 3 — imports + config
+import torch  # import torch before lightgbm/sklearn (avoids OpenMP clashes)
+import torch.nn as nn
+import copy, time, datetime as dt
+import numpy as np
+import pandas as pd
+import lightgbm as lgb
+import xgboost as xgb
+from catboost import CatBoostClassifier, Pool
+from scipy.optimize import minimize
+from scipy.special import logit
+from scipy.stats import rankdata
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import roc_auc_score
+from sklearn.model_selection import StratifiedKFold
+from sklearn.preprocessing import QuantileTransformer
+
+OOF_DIR, SUB_DIR = "/content/oof", "/content/submissions"
+os.makedirs(OOF_DIR, exist_ok=True); os.makedirs(SUB_DIR, exist_ok=True)
+GPU = torch.cuda.is_available()
+DEVICE = "cuda" if GPU else "cpu"
+N_JOBS = os.cpu_count()
+
+ID_COL, TARGET, TARGET_MAP = "id", "attrition", {"No": 0, "Yes": 1}
+NUM_COLS = ["age", "job_level", "monthly_income", "stock_option_level", "salary_hike_pct",
+            "years_at_company", "total_working_years", "years_since_promotion", "num_prior_companies",
+            "commute_minutes", "overtime_hours_per_week", "business_travel_days_per_year",
+            "training_hours", "manager_support_score", "burnout_score", "engagement_score",
+            "work_life_balance_score", "performance_rating", "last_review_score", "perceived_ai_job_risk"]
+CAT_COLS = ["gender", "marital_status", "education_level", "department", "job_role", "work_mode"]
+BOOL_COLS = ["uses_ai_tools_at_work"]
+RAW_FEATURES = NUM_COLS + CAT_COLS + BOOL_COLS
+
+SEED = 42
+N_SPLITS = 5            # 5 for iteration, 10 for final runs
+SEEDS = [42]            # final: [42, 2026, 777]
+# Phase-2 result on local CV: every hand-made feature group scored <= raw features,
+# so the default is raw. Set e.g. ["num_te"] to test a group.
+GROUPS = []
+print("device:", DEVICE)
+
+# %% CELL 4 — load data (downcast) + shared folds
+def downcast(df):
+    for c in df.columns:
+        if pd.api.types.is_bool_dtype(df[c]): df[c] = df[c].astype(np.int8)
+        elif pd.api.types.is_integer_dtype(df[c]): df[c] = pd.to_numeric(df[c], downcast="integer")
+        elif pd.api.types.is_float_dtype(df[c]): df[c] = df[c].astype(np.float32)
+    return df
+
+train_raw = pd.read_csv(f"{DATA_DIR}/train.csv")
+test_raw = pd.read_csv(f"{DATA_DIR}/test.csv")
+assert len(train_raw) == 699_689 and len(test_raw) == 299_867
+y = train_raw[TARGET].map(TARGET_MAP).to_numpy(np.int8)
+test_ids = test_raw[ID_COL].to_numpy()
+train = downcast(train_raw[RAW_FEATURES].copy()); test = downcast(test_raw[RAW_FEATURES].copy())
+del train_raw, test_raw
+for c in CAT_COLS:
+    dtype = pd.CategoricalDtype(sorted(set(train[c]) | set(test[c])))
+    train[c], test[c] = train[c].astype(dtype), test[c].astype(dtype)
+
+def get_folds(n_splits, seed=SEED):
+    path = f"{OOF_DIR}/folds_k{n_splits}_s{seed}.npy"
+    if os.path.exists(path): return np.load(path)
+    f = np.full(len(y), -1, np.int8)
+    for k, (_, va) in enumerate(StratifiedKFold(n_splits, shuffle=True, random_state=seed).split(np.zeros(len(y)), y)):
+        f[va] = k
+    np.save(path, f); return f
+
+print(train.shape, test.shape, "pos_rate", round(y.mean(), 6))
+
+# %% CELL 5 — feature groups (target-free, on train+test) + leak-free in-fold TE
+TE_KEY = "tekey_"  # encode-only keys: target-encoded in-fold then dropped
+
+def fe_wellbeing(d):
+    ai = d.uses_ai_tools_at_work.astype(np.float32)
+    return {"net_wellbeing_index": d.engagement_score + d.manager_support_score + d.work_life_balance_score - d.burnout_score,
+            "overtime_burnout_product": d.overtime_hours_per_week * d.burnout_score,
+            "ai_anxiety_ratio": d.perceived_ai_job_risk / (d.engagement_score + 1.0),
+            "ai_unequipped_risk": d.perceived_ai_job_risk * (1.0 - ai)}
+
+def fe_compensation(d):
+    inc = d.monthly_income.astype(np.float32)
+    return {"income_per_overtime": inc / (d.overtime_hours_per_week + 1.0),
+            "real_value_hike": inc * d.salary_hike_pct / 100.0,
+            "income_to_age_ratio": inc / (d.age + 1.0)}
+
+def fe_groupdev(d):
+    inc, out = d.monthly_income.astype(np.float32), {}
+    for name, keys in (("lvl", ["job_level"]), ("role_mode", ["job_role", "work_mode"])):
+        g = inc.groupby([d[k] for k in keys], observed=True)
+        m, s = g.transform("mean"), g.transform("std").fillna(0)
+        out[f"income_dev_{name}"], out[f"income_z_{name}"] = inc - m, (inc - m) / (s + 1e-6)
+    return out
+
+def fe_career(d):
+    return {"promotion_stagnation_ratio": d.years_since_promotion / (d.years_at_company + 1.0),
+            "company_loyalty_ratio": d.years_at_company / (d.total_working_years + 1.0),
+            "tenure_diff": d.total_working_years - d.years_at_company}
+
+def fe_anomaly(d):
+    return {"flag_impossible_tenure": (d.years_at_company > d.total_working_years).astype(np.int8),
+            "flag_impossible_promo": (d.years_since_promotion > d.years_at_company).astype(np.int8),
+            "flag_impossible_experience": (d.total_working_years > d.age - 15).astype(np.int8)}
+
+def fe_freq(d):
+    return {f"freq_{c}": d[c].map(d[c].value_counts()).astype(np.float32)
+            for c in ["monthly_income", "age", "overtime_hours_per_week", "job_role"]}
+
+def _rma(d):
+    return (d.job_role.astype(str) + "_" + d.work_mode.astype(str) + "_"
+            + d.uses_ai_tools_at_work.astype(bool).astype(str)).astype("category")
+
+FEATURE_GROUPS = {
+    "wellbeing": fe_wellbeing, "compensation": fe_compensation, "groupdev": fe_groupdev,
+    "career": fe_career, "anomaly": fe_anomaly, "freq": fe_freq,
+    "role_mode_ai": lambda d: {"role_mode_ai": _rma(d)},
+    "role_mode_ai_te": lambda d: {TE_KEY + "role_mode_ai": _rma(d)},
+    "num_te": lambda d: {TE_KEY + c: d[c].astype("category") for c in NUM_COLS},
+}
+TE_COLS_BY_GROUP = {"role_mode_ai": ["role_mode_ai"], "role_mode_ai_te": [TE_KEY + "role_mode_ai"],
+                    "num_te": [TE_KEY + c for c in NUM_COLS]}
+
+def build_features(groups):
+    full = pd.concat([train, test], ignore_index=True)
+    new = {}
+    for g in groups: new.update(FEATURE_GROUPS[g](full))
+    if new:
+        nd = pd.DataFrame(new)
+        for c in nd.columns:
+            if pd.api.types.is_float_dtype(nd[c]): nd[c] = nd[c].astype(np.float32)
+        full = pd.concat([full, nd], axis=1)
+    cats = [c for c in full.columns if isinstance(full[c].dtype, pd.CategoricalDtype) and not c.startswith(TE_KEY)]
+    te = [c for g in groups for c in TE_COLS_BY_GROUP.get(g, [])]
+    n = len(train)
+    return full.iloc[:n].reset_index(drop=True), full.iloc[n:].reset_index(drop=True), cats, te
+
+def _smoothed(keys, yy, prior, m):
+    st = pd.DataFrame({"k": keys.to_numpy(), "y": yy}).groupby("k", observed=True)["y"].agg(["sum", "count"])
+    return (st["sum"] + prior * m) / (st["count"] + m)
+
+def target_encode_in_fold(tr_keys, y_tr, apply_keys, n_inner=5, m=20.0, seed=SEED):
+    """Train-fold rows get inner-OOF encodings; val/test use stats from the full train fold."""
+    prior = float(y_tr.mean()); tr_enc = np.empty(len(tr_keys), np.float32)
+    for a, b in StratifiedKFold(n_inner, shuffle=True, random_state=seed).split(np.zeros(len(y_tr)), y_tr):
+        tr_enc[b] = tr_keys.iloc[b].map(_smoothed(tr_keys.iloc[a], y_tr[a], prior, m)).astype(np.float32).fillna(prior).to_numpy()
+    full_m = _smoothed(tr_keys, y_tr, prior, m)
+    return tr_enc, [k.map(full_m).astype(np.float32).fillna(prior).to_numpy() for k in apply_keys]
+
+def add_te(X_tr, X_va, X_te, y_tr, te_cols, seed):
+    if not te_cols: return X_tr, X_va, X_te
+    enc = {"tr": {}, "va": {}, "te": {}}
+    for c in te_cols:
+        a, (b, t) = target_encode_in_fold(X_tr[c], y_tr, [X_va[c], X_te[c]], seed=seed)
+        nm = "te_" + c.removeprefix(TE_KEY)
+        enc["tr"][nm], enc["va"][nm], enc["te"][nm] = a, b, t
+    keys = [c for c in te_cols if c.startswith(TE_KEY)]
+    return tuple(pd.concat([X.drop(columns=keys), pd.DataFrame(enc[p], index=X.index)], axis=1)
+                 for X, p in ((X_tr, "tr"), (X_va, "va"), (X_te, "te")))
+
+# %% CELL 6 — generic CV runner (artifacts: oof/<name>_oof.npy, oof/<name>_test.npy)
+LOG = []
+
+def auc(a, b): return float(roc_auc_score(a, b))
+
+def write_submission(preds, name):
+    sample = pd.read_csv(f"{DATA_DIR}/sample_submission.csv")
+    sub = pd.DataFrame({ID_COL: test_ids, TARGET: np.asarray(preds, np.float64)})
+    assert sub.shape == (299_867, 2) and (sub[ID_COL].values == sample[ID_COL].values).all()
+    assert sub[TARGET].notna().all() and sub[TARGET].between(0, 1).all()
+    path = f"{SUB_DIR}/{name}.csv"; sub.to_csv(path, index=False)
+    print("[submission]", path, sub.shape); return path
+
+def run_cv(name, fit_predict, groups=GROUPS, n_splits=N_SPLITS, seeds=SEEDS, use_te=True,
+           prepare=None, save=True, sub=True):
+    t0 = time.time()
+    X, X_test, cats, te = build_features(groups)
+    if not use_te: te = []
+    if prepare: X, X_test, cats = prepare(X, X_test, cats)
+    folds = get_folds(n_splits)
+    oof, tst = np.zeros(len(X)), np.zeros(len(X_test))
+    for seed in seeds:
+        oof_s, tst_s = np.zeros(len(X)), np.zeros(len(X_test))
+        for k in range(n_splits):
+            tr, va = np.flatnonzero(folds != k), np.flatnonzero(folds == k)
+            X_tr, X_va, X_te = add_te(X.iloc[tr], X.iloc[va], X_test, y[tr], te, seed)
+            t = time.time()
+            p_va, p_te, info = fit_predict(X_tr, y[tr], X_va, y[va], X_te, cats, seed)
+            oof_s[va] = p_va; tst_s += p_te / n_splits
+            print(f"  seed={seed} fold={k} auc={auc(y[va], p_va):.6f} {info} [{time.time()-t:.0f}s]")
+        print(f"[seed {seed}] OOF AUC={auc(y, oof_s):.6f}")
+        oof += oof_s / len(seeds); tst += tst_s / len(seeds)
+    pf = [auc(y[folds == k], oof[folds == k]) for k in range(n_splits)]
+    score = auc(y, oof)
+    print(f"{name}: OVERALL OOF AUC = {score:.6f} (fold std {np.std(pf):.6f}) [{(time.time()-t0)/60:.1f} min]")
+    LOG.append({"time": dt.datetime.now().strftime("%H:%M"), "model": name, "groups": ",".join(groups) or "raw",
+                "folds": n_splits, "seeds": ",".join(map(str, seeds)), "oof_auc": round(score, 6)})
+    if save:
+        np.save(f"{OOF_DIR}/{name}_oof.npy", oof.astype(np.float32))
+        np.save(f"{OOF_DIR}/{name}_test.npy", tst.astype(np.float32))
+        if sub: write_submission(tst, name)
+    return score
+
+# %% CELL 7 — Model 1: LightGBM (CPU; pip LightGBM on Colab has no CUDA build)
+def lgbm_fit(X_tr, y_tr, X_va, y_va, X_te, cats, seed, lr=0.05):
+    params = dict(objective="binary", metric="auc", learning_rate=lr, num_leaves=63, min_child_samples=100,
+                  feature_fraction=0.7, bagging_fraction=0.8, bagging_freq=1, lambda_l2=1.0, max_bin=255,
+                  cat_smooth=10.0, cat_l2=10.0, n_jobs=N_JOBS, seed=seed, verbose=-1)
+    dtr = lgb.Dataset(X_tr, y_tr, categorical_feature=cats)
+    dva = lgb.Dataset(X_va, y_va, reference=dtr, categorical_feature=cats)
+    m = lgb.train(params, dtr, 20000, valid_sets=[dva], callbacks=[lgb.early_stopping(200, verbose=False)])
+    return m.predict(X_va, num_iteration=m.best_iteration), m.predict(X_te, num_iteration=m.best_iteration), f"it={m.best_iteration}"
+
+run_cv("lgbm", lgbm_fit)
+
+# %% CELL 8 — Model 2: CatBoost (GPU if available; native cats + categorical copies of numerics)
+NUM_AS_CAT = ["monthly_income", "overtime_hours_per_week", "salary_hike_pct",
+              "total_working_years", "years_at_company", "age"]
+
+def cb_prepare(X, X_test, cats):
+    n, full = len(X), pd.concat([X, X_test], ignore_index=True)
+    cats = list(cats) + [c for c in full.columns if c.startswith(TE_KEY)]  # CatBoost encodes keys natively
+    for c in cats: full[c] = full[c].cat.codes.astype(np.int32)
+    for c in NUM_AS_CAT:
+        full[c + "_cat"] = pd.factorize(full[c])[0].astype(np.int32); cats.append(c + "_cat")
+    return full.iloc[:n].reset_index(drop=True), full.iloc[n:].reset_index(drop=True), cats
+
+def cb_fit(X_tr, y_tr, X_va, y_va, X_te, cats, seed):
+    m = CatBoostClassifier(loss_function="Logloss", eval_metric="AUC", iterations=8000, learning_rate=0.08,
+                           depth=7, l2_leaf_reg=5.0, random_strength=1.0, bootstrap_type="Bernoulli",
+                           subsample=0.8, border_count=254, one_hot_max_size=4,
+                           max_ctr_complexity=2 if GPU else 1,
+                           task_type="GPU" if GPU else "CPU", thread_count=N_JOBS, random_seed=seed,
+                           early_stopping_rounds=200, use_best_model=True, verbose=0, allow_writing_files=False)
+    m.fit(Pool(X_tr, y_tr, cat_features=cats), eval_set=Pool(X_va, y_va, cat_features=cats))
+    return (m.predict_proba(Pool(X_va, cat_features=cats))[:, 1],
+            m.predict_proba(Pool(X_te, cat_features=cats))[:, 1], f"it={m.get_best_iteration()}")
+
+run_cv("catboost", cb_fit, use_te=False, prepare=cb_prepare)
+
+# %% CELL 9 — Model 3: XGBoost (CUDA if available)
+def xgb_fit(X_tr, y_tr, X_va, y_va, X_te, cats, seed, lr=0.05):
+    params = dict(objective="binary:logistic", eval_metric="auc", tree_method="hist", device=DEVICE,
+                  learning_rate=lr, max_depth=7, min_child_weight=10, subsample=0.8, colsample_bytree=0.7,
+                  reg_alpha=2.0, reg_lambda=10.0, max_bin=256, max_cat_to_onehot=4, nthread=N_JOBS, seed=seed)
+    dtr = xgb.DMatrix(X_tr, y_tr, enable_categorical=True)
+    dva = xgb.DMatrix(X_va, y_va, enable_categorical=True)
+    dte = xgb.DMatrix(X_te, enable_categorical=True)
+    b = xgb.train(params, dtr, 20000, evals=[(dva, "val")], early_stopping_rounds=200, verbose_eval=False)
+    r = (0, b.best_iteration + 1)
+    return b.predict(dva, iteration_range=r), b.predict(dte, iteration_range=r), f"it={b.best_iteration}"
+
+run_cv("xgb", xgb_fit)
+
+# %% CELL 10 — Model 4: Tabular ResNet-MLP (QuantileTransformer + entity embeddings)
+class ResBlock(nn.Module):
+    def __init__(s, d, p):
+        super().__init__()
+        s.f = nn.Sequential(nn.BatchNorm1d(d), nn.SiLU(), nn.Linear(d, d),
+                            nn.BatchNorm1d(d), nn.SiLU(), nn.Dropout(p), nn.Linear(d, d))
+    def forward(s, x): return x + s.f(x)
+
+class TabResNet(nn.Module):
+    def __init__(s, n_num, cards, d=256, n_blocks=3, p=0.15):
+        super().__init__()
+        s.embs = nn.ModuleList(nn.Embedding(c + 1, min(16, (c + 1) // 2 + 1)) for c in cards)
+        s.inp = nn.Linear(n_num + sum(e.embedding_dim for e in s.embs), d)
+        s.blocks = nn.Sequential(*[ResBlock(d, p) for _ in range(n_blocks)])
+        s.head = nn.Sequential(nn.BatchNorm1d(d), nn.SiLU(), nn.Dropout(p), nn.Linear(d, 1))
+    def forward(s, xn, xc):
+        z = torch.cat([xn] + [e(xc[:, i]) for i, e in enumerate(s.embs)], 1)
+        return s.head(s.blocks(s.inp(z))).squeeze(1)
+
+@torch.no_grad()
+def nn_predict(model, xn, xc, bs=65536):
+    model.eval()
+    return torch.cat([torch.sigmoid(model(xn[i:i+bs], xc[i:i+bs])) for i in range(0, len(xn), bs)]).cpu().numpy()
+
+def mlp_fit(X_tr, y_tr, X_va, y_va, X_te, cats, seed, epochs=15, bs=2048, lr=2e-3):
+    torch.manual_seed(seed)
+    nums = [c for c in X_tr.columns if c not in cats]
+    qt = QuantileTransformer(n_quantiles=1000, output_distribution="normal", subsample=200_000, random_state=seed)
+    T = lambda a: torch.from_numpy(np.ascontiguousarray(a)).to(DEVICE)
+    xn_tr = T(qt.fit_transform(X_tr[nums].to_numpy(np.float32)).astype(np.float32))  # fit on train fold only
+    xn_va = T(qt.transform(X_va[nums].to_numpy(np.float32)).astype(np.float32))
+    xn_te = T(qt.transform(X_te[nums].to_numpy(np.float32)).astype(np.float32))
+    C_ = lambda X: T(np.stack([X[c].cat.codes.to_numpy() + 1 for c in cats], 1).astype(np.int64))
+    xc_tr, xc_va, xc_te = C_(X_tr), C_(X_va), C_(X_te)
+    yt = T(y_tr.astype(np.float32))
+    model = TabResNet(len(nums), [len(X_tr[c].cat.categories) for c in cats]).to(DEVICE)
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-5)
+    steps = (len(yt) + bs - 1) // bs
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs * steps)
+    loss_fn, best = nn.BCEWithLogitsLoss(), (-1, None, -1)
+    for ep in range(epochs):
+        model.train(); perm = torch.randperm(len(yt), device=DEVICE)
+        for i in range(steps):
+            idx = perm[i*bs:(i+1)*bs]
+            opt.zero_grad(set_to_none=True)
+            loss_fn(model(xn_tr[idx], xc_tr[idx]), yt[idx]).backward()
+            opt.step(); sched.step()
+        a = roc_auc_score(y_va, nn_predict(model, xn_va, xc_va))
+        if a > best[0]: best = (a, copy.deepcopy(model.state_dict()), ep)
+    model.load_state_dict(best[1])
+    return nn_predict(model, xn_va, xc_va), nn_predict(model, xn_te, xc_te), f"ep={best[2]}"
+
+run_cv("mlp", mlp_fit)
+
+# %% CELL 11 — Ensemble: raw vs rank blending, Nelder-Mead / hill climbing / logit stacking
+# Each fitted blender is scored by outer CV on the shared folds (no in-sample optimism).
+MODELS = ["lgbm", "catboost", "xgb", "mlp"]
+ENS_SPLITS = N_SPLITS  # must match the folds used to train the models
+
+def _norm(w):
+    w = np.abs(w); return w / w.sum() if w.sum() > 0 else np.full_like(w, 1 / len(w))
+
+class Mean:
+    def fit(s, P, y): return None
+    def apply(s, P, w): return P.mean(1)
+class NelderMead:
+    def fit(s, P, y):
+        m = P.shape[1]
+        r = minimize(lambda w: -auc(y, P @ _norm(w)), np.full(m, 1 / m), method="Nelder-Mead",
+                     options={"maxiter": 60 * m, "xatol": 1e-4, "fatol": 1e-7})
+        return _norm(r.x)
+    def apply(s, P, w): return P @ w
+class HillClimb:
+    def fit(s, P, y, steps=40):
+        m = P.shape[1]; c = np.zeros(m); c[np.argmax([auc(y, P[:, j]) for j in range(m)])] = 1
+        best = auc(y, P @ (c / c.sum()))
+        for _ in range(steps):
+            tr = [auc(y, P @ ((c + np.eye(m)[j]) / (c.sum() + 1))) for j in range(m)]
+            j = int(np.argmax(tr))
+            if tr[j] <= best + 1e-7: break
+            c[j] += 1; best = tr[j]
+        return c / c.sum()
+    def apply(s, P, w): return P @ w
+class LogitStack:
+    def fit(s, P, y): return LogisticRegression(max_iter=1000).fit(logit(np.clip(P, 1e-6, 1 - 1e-6)), y)
+    def apply(s, P, m): return m.predict_proba(logit(np.clip(P, 1e-6, 1 - 1e-6)))[:, 1]
+
+oof_raw = np.column_stack([np.load(f"{OOF_DIR}/{n}_oof.npy").astype(np.float64) for n in MODELS])
+tst_raw = np.column_stack([np.load(f"{OOF_DIR}/{n}_test.npy").astype(np.float64) for n in MODELS])
+rk = lambda M: np.column_stack([rankdata(M[:, j]) / len(M) for j in range(M.shape[1])])
+oof_rank, tst_rank = rk(oof_raw), rk(tst_raw)
+folds = get_folds(ENS_SPLITS)
+for j, n in enumerate(MODELS): print(f"{n:<10s} OOF AUC {auc(y, oof_raw[:, j]):.6f}")
+print(pd.DataFrame(oof_rank, columns=MODELS).corr().round(4))
+
+cands = {"raw_mean": (Mean(), "raw"), "rank_mean": (Mean(), "rank"),
+         "raw_nelder_mead": (NelderMead(), "raw"), "rank_nelder_mead": (NelderMead(), "rank"),
+         "rank_hill_climb": (HillClimb(), "rank"), "logit_stack": (LogitStack(), "raw")}
+res = {}
+for key, (b, space) in cands.items():
+    P = oof_rank if space == "rank" else oof_raw
+    out = np.zeros(len(y))
+    for k in range(ENS_SPLITS):
+        tr, va = folds != k, folds == k
+        out[va] = b.apply(P[va], b.fit(P[tr], y[tr]))
+    res[key] = float(np.mean([auc(y[folds == k], out[folds == k]) for k in range(ENS_SPLITS)]))
+    print(f"{key:<18s} honest CV {res[key]:.6f}")
+
+best = max(res, key=res.get); b, space = cands[best]
+P, PT = (oof_rank, tst_rank) if space == "rank" else (oof_raw, tst_raw)
+params = b.fit(P, y)
+final = b.apply(PT, params)
+if space == "rank": final = rankdata(final) / len(final)
+print("selected:", best, "weights:", np.round(params, 3) if isinstance(params, np.ndarray) else "-")
+path = write_submission(np.clip(final, 0, 1), f"ensemble_{best}")
+display(pd.DataFrame(LOG))
+
+# %% CELL 12 — download submission (or submit with the Kaggle API)
+from google.colab import files
+files.download(path)
+# !kaggle competitions submit -c playground-series-s6e12 -f {path} -m "ensemble {best}"

@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+oof/*.npy
+folds/*.npy
+submissions/*.csv
+catboost_info/
+.venv/
+.pip_tmp/
