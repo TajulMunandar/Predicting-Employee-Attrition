@@ -1,9 +1,11 @@
 # %% [markdown]
 # # Kaggle PS S6E12 — Predicting Employee Attrition (Colab, self-contained)
 # Mirrors the local `src/` pipeline: shared Stratified K-Fold, leak-free in-fold target
-# encoding, LightGBM / CatBoost / XGBoost / Tabular ResNet-MLP, honest-CV ensembling.
+# encoding, shallow LightGBM (x2) / CatBoost / XGBoost, additive one-hot logistic regression,
+# optional Tabular ResNet-MLP, honest-CV ensembling.
 # Runtime → Change runtime type → **T4 GPU** recommended (XGBoost, CatBoost, MLP use it).
 # Paste each `# %%` block into its own Colab cell and run top to bottom.
+# Set FINAL = True in CELL 3 for the final 10-fold / 3-seed run.
 
 # %% CELL 1 — install + hardware check
 !pip -q install catboost
@@ -63,12 +65,31 @@ BOOL_COLS = ["uses_ai_tools_at_work"]
 RAW_FEATURES = NUM_COLS + CAT_COLS + BOOL_COLS
 
 SEED = 42
-N_SPLITS = 5            # 5 for iteration, 10 for final runs
-SEEDS = [42]            # final: [42, 2026, 777]
+FINAL = True            # False: quick 5-fold / 1 seed.  True: 10-fold / 3 seeds for the final submission
+N_SPLITS = 10 if FINAL else 5
+SEEDS = [42, 2026, 777] if FINAL else [42]
+# LightGBM runs on CPU: free Colab has only 2 cores, where one 10-fold LGBM pass takes ~1 h.
+# There it gets 1 seed; with more cores (Colab Pro / local) it gets all seeds.
+LGBM_SEEDS = SEEDS if (os.cpu_count() or 2) >= 8 else SEEDS[:1]
+CB_SEEDS = SEEDS[:1]    # CatBoost is still unproven here: 1 seed until it earns blend weight
+RUN_PLAIN_LGBM = False  # local 5-fold run: plain LGBM got blend weight 0 (rank corr 0.9989 with XGB)
+RUN_MLP = False         # first Colab run: MLP got ~0 blend weight
 # Phase-2 result on local CV: every hand-made feature group scored <= raw features,
-# so the default is raw. Set e.g. ["num_te"] to test a group.
+# so the default is raw. "num_te" (in-fold TE of every numeric value) is the one exception:
+# it is trained as a separate LightGBM model ("lgbm_te") for ensemble diversity.
 GROUPS = []
-print("device:", DEVICE)
+
+# The data is close to ADDITIVE: shallower trees score better at every step. Local fold-0 AUC,
+# LGBM lr=0.05:  leaves 63 0.83529 | 7 0.83590 | 5 0.83606 | 4 0.83609 | 3 0.83622 | 2 (stumps) 0.83563
+#   leaves 3 + num_te 0.83650 (best single).  A linear model on one-hot values gets 0.83515.
+# So leaves=3 (at most 2-feature interactions). XGB depth 2 / CatBoost depth 3 follow the same
+# logic but were not swept locally: if time allows, try XGB 2 vs 3 and CatBoost 3 vs 4.
+# Shallow LGBM is slow on Colab's 2 CPU cores (~4.7k rounds at lr 0.05); keep lr at 0.05.
+LGBM_LEAVES = 3
+LGBM_LR = 0.05
+XGB_DEPTH = 2
+CB_DEPTH = 3
+print("device:", DEVICE, "| FINAL:", FINAL, "| folds:", N_SPLITS, "| seeds:", SEEDS)
 
 # %% CELL 4 — load data (downcast) + shared folds
 def downcast(df):
@@ -228,20 +249,27 @@ def run_cv(name, fit_predict, groups=GROUPS, n_splits=N_SPLITS, seeds=SEEDS, use
     if save:
         np.save(f"{OOF_DIR}/{name}_oof.npy", oof.astype(np.float32))
         np.save(f"{OOF_DIR}/{name}_test.npy", tst.astype(np.float32))
+        with open(f"{OOF_DIR}/{name}.nsplits", "w") as f: f.write(str(n_splits))  # ensemble checks this
         if sub: write_submission(tst, name)
     return score
 
-# %% CELL 7 — Model 1: LightGBM (CPU; pip LightGBM on Colab has no CUDA build)
-def lgbm_fit(X_tr, y_tr, X_va, y_va, X_te, cats, seed, lr=0.05):
-    params = dict(objective="binary", metric="auc", learning_rate=lr, num_leaves=63, min_child_samples=100,
+# %% CELL 7 — Model 1: LightGBM, shallow (CPU; pip LightGBM on Colab has no CUDA build)
+def lgbm_fit(X_tr, y_tr, X_va, y_va, X_te, cats, seed, lr=LGBM_LR, leaves=LGBM_LEAVES):
+    params = dict(objective="binary", metric="auc", learning_rate=lr, num_leaves=leaves, min_child_samples=100,
                   feature_fraction=0.7, bagging_fraction=0.8, bagging_freq=1, lambda_l2=1.0, max_bin=255,
                   cat_smooth=10.0, cat_l2=10.0, n_jobs=N_JOBS, seed=seed, verbose=-1)
     dtr = lgb.Dataset(X_tr, y_tr, categorical_feature=cats)
     dva = lgb.Dataset(X_va, y_va, reference=dtr, categorical_feature=cats)
-    m = lgb.train(params, dtr, 20000, valid_sets=[dva], callbacks=[lgb.early_stopping(200, verbose=False)])
+    # shallow trees + small lr need many rounds: 30k cap, patient early stopping
+    m = lgb.train(params, dtr, 30000, valid_sets=[dva], callbacks=[lgb.early_stopping(300, verbose=False)])
     return m.predict(X_va, num_iteration=m.best_iteration), m.predict(X_te, num_iteration=m.best_iteration), f"it={m.best_iteration}"
 
-run_cv("lgbm", lgbm_fit)
+if RUN_PLAIN_LGBM:
+    run_cv("lgbm", lgbm_fit, seeds=LGBM_SEEDS)
+
+# %% CELL 7b — Model 1b: LightGBM + in-fold TE of every numeric value (best single model)
+# Local 5-fold OOF: 0.836479 (plain leaves-3 LGBM 0.836148); blend weight 0.50.
+run_cv("lgbm_te", lgbm_fit, groups=["num_te"], seeds=LGBM_SEEDS)
 
 # %% CELL 8 — Model 2: CatBoost (GPU if available; native cats + categorical copies of numerics)
 NUM_AS_CAT = ["monthly_income", "overtime_hours_per_week", "salary_hike_pct",
@@ -256,33 +284,57 @@ def cb_prepare(X, X_test, cats):
     return full.iloc[:n].reset_index(drop=True), full.iloc[n:].reset_index(drop=True), cats
 
 def cb_fit(X_tr, y_tr, X_va, y_va, X_te, cats, seed):
-    m = CatBoostClassifier(loss_function="Logloss", eval_metric="AUC", iterations=8000, learning_rate=0.08,
-                           depth=7, l2_leaf_reg=5.0, random_strength=1.0, bootstrap_type="Bernoulli",
+    m = CatBoostClassifier(loss_function="Logloss", eval_metric="AUC", iterations=15000, learning_rate=0.08,
+                           depth=CB_DEPTH, l2_leaf_reg=5.0, random_strength=1.0, bootstrap_type="Bernoulli",
                            subsample=0.8, border_count=254, one_hot_max_size=4,
                            max_ctr_complexity=2 if GPU else 1,
                            task_type="GPU" if GPU else "CPU", thread_count=N_JOBS, random_seed=seed,
-                           early_stopping_rounds=200, use_best_model=True, verbose=0, allow_writing_files=False)
+                           early_stopping_rounds=300, use_best_model=True, verbose=0, allow_writing_files=False)
     m.fit(Pool(X_tr, y_tr, cat_features=cats), eval_set=Pool(X_va, y_va, cat_features=cats))
     return (m.predict_proba(Pool(X_va, cat_features=cats))[:, 1],
             m.predict_proba(Pool(X_te, cat_features=cats))[:, 1], f"it={m.get_best_iteration()}")
 
-run_cv("catboost", cb_fit, use_te=False, prepare=cb_prepare)
+run_cv("catboost", cb_fit, use_te=False, prepare=cb_prepare, seeds=CB_SEEDS)
 
-# %% CELL 9 — Model 3: XGBoost (CUDA if available)
+# %% CELL 9 — Model 3: XGBoost, shallow (CUDA if available)
 def xgb_fit(X_tr, y_tr, X_va, y_va, X_te, cats, seed, lr=0.05):
     params = dict(objective="binary:logistic", eval_metric="auc", tree_method="hist", device=DEVICE,
-                  learning_rate=lr, max_depth=7, min_child_weight=10, subsample=0.8, colsample_bytree=0.7,
+                  learning_rate=lr, max_depth=XGB_DEPTH, min_child_weight=10, subsample=0.8, colsample_bytree=0.7,
                   reg_alpha=2.0, reg_lambda=10.0, max_bin=256, max_cat_to_onehot=4, nthread=N_JOBS, seed=seed)
     dtr = xgb.DMatrix(X_tr, y_tr, enable_categorical=True)
     dva = xgb.DMatrix(X_va, y_va, enable_categorical=True)
     dte = xgb.DMatrix(X_te, enable_categorical=True)
-    b = xgb.train(params, dtr, 20000, evals=[(dva, "val")], early_stopping_rounds=200, verbose_eval=False)
+    b = xgb.train(params, dtr, 30000, evals=[(dva, "val")], early_stopping_rounds=300, verbose_eval=False)
     r = (0, b.best_iteration + 1)
     return b.predict(dva, iteration_range=r), b.predict(dte, iteration_range=r), f"it={b.best_iteration}"
 
-run_cv("xgb", xgb_fit)
+run_cv("xgb", xgb_fit)  # local 5-fold OOF 0.836190, blend weight 0.33
 
-# %% CELL 10 — Model 4: Tabular ResNet-MLP (QuantileTransformer + entity embeddings)
+# %% CELL 9b — Model 3b: XGBoost depth 2 + in-fold TE of every numeric value (new; diversity)
+run_cv("xgb_te", xgb_fit, groups=["num_te"])
+
+# %% CELL 10 — Model 4: additive logistic regression on one-hot of every raw value
+# A purely additive model (no interactions) scores close to the GBDTs but errs differently
+# (rank corr ~0.987), so it adds diversity to the blend. Local fold-0 check (rank blends):
+#   LGBM leaves 7 0.83590 + 35% LR -> 0.83635;  leaves 3 + num_te 0.83650 + 25% LR -> 0.83661
+#   leaves 3 + leaves 4 num_te + LR (0.35/0.3/0.35) -> 0.83665
+# Keep it simple: binning monthly_income or adding pairwise interactions both scored LOWER.
+# Deterministic, so one seed is enough.
+from sklearn.preprocessing import OneHotEncoder
+
+def lr_fit(X_tr, y_tr, X_va, y_va, X_te, cats, seed, C=0.05, min_freq=100):
+    S = lambda X: X.astype(str)  # every value (numeric too) becomes its own category
+    enc = OneHotEncoder(handle_unknown="infrequent_if_exist", min_frequency=min_freq)
+    A = enc.fit_transform(S(X_tr))  # fit on the training fold only
+    m = LogisticRegression(C=C, max_iter=4000).fit(A, y_tr)
+    return (m.predict_proba(enc.transform(S(X_va)))[:, 1],
+            m.predict_proba(enc.transform(S(X_te)))[:, 1], f"cols={A.shape[1]}")
+
+run_cv("lr", lr_fit, groups=[], use_te=False, seeds=[42])
+
+# %% CELL 11 — (optional) Model 5: Tabular ResNet-MLP (QuantileTransformer + entity embeddings)
+# The first Colab run gave the MLP ~0 blend weight (slot 2 came out rank-identical to slot 1),
+# so this cell is optional. Skip it to save GPU time; the ensemble uses it only if it exists.
 class ResBlock(nn.Module):
     def __init__(s, d, p):
         super().__init__()
@@ -334,16 +386,25 @@ def mlp_fit(X_tr, y_tr, X_va, y_va, X_te, cats, seed, epochs=15, bs=2048, lr=2e-
     model.load_state_dict(best[1])
     return nn_predict(model, xn_va, xc_va), nn_predict(model, xn_te, xc_te), f"ep={best[2]}"
 
-run_cv("mlp", mlp_fit)
+if RUN_MLP:
+    run_cv("mlp", mlp_fit)
 
-# %% CELL 11 — Ensemble: 2 final submission slots (Kaggle lets you select 2)
-#   SLOT 1  safe GBDT trio (LGBM + CatBoost + XGB), OOF-optimised weights
-#   SLOT 2  full hybrid (GBDT trio + MLP), rank averaging
-# Every candidate is scored by honest outer CV on the shared folds (fit weights on K-1
-# folds of OOF, score the held-out fold); the winner is refit on all OOF rows.
-GBDT_MODELS = ["lgbm", "catboost", "xgb"]
-NN_MODELS = ["mlp"]
+# %% CELL 12 — Ensemble: 2 final submission slots (Kaggle lets you select 2)
+#   SLOT 1  all models (shallow GBDTs + additive LR [+ MLP]), best OOF-fitted method
+#   SLOT 2  same models, plain rank average (no fitted weights: a robust second opinion)
+# Every fitted candidate is scored by honest outer CV on the shared folds (fit weights on
+# K-1 folds of OOF, score the held-out fold); the winner is refit on all OOF rows.
+# Only models whose artifacts exist (from THIS run's fold split) are used.
+WANTED = ["lgbm", "lgbm_te", "catboost", "xgb", "xgb_te", "lr", "mlp"]
 ENS_SPLITS = N_SPLITS  # must match the folds used to train the models
+
+def _trained_on(n):
+    p = f"{OOF_DIR}/{n}.nsplits"
+    return int(open(p).read()) if os.path.exists(p) else None
+
+MODELS = [n for n in WANTED if os.path.exists(f"{OOF_DIR}/{n}_test.npy") and _trained_on(n) == ENS_SPLITS]
+skipped = [n for n in WANTED if os.path.exists(f"{OOF_DIR}/{n}_test.npy") and n not in MODELS]
+print("models in blend:", MODELS, "| skipped (other fold split):", skipped)
 folds = get_folds(ENS_SPLITS)
 
 def fast_auc(yy, s):
@@ -362,7 +423,7 @@ class NelderMead:
     def fit(s, P, yy):
         m = P.shape[1]
         r = minimize(lambda w: -fast_auc(yy, P @ _norm(w)), np.full(m, 1 / m), method="Nelder-Mead",
-                     options={"maxiter": 25 * m, "xatol": 1e-3, "fatol": 1e-6})
+                     options={"maxiter": 40 * m, "xatol": 1e-3, "fatol": 1e-6})
         return _norm(r.x)
     def apply(s, P, w): return P @ w
 class HillClimb:
@@ -376,11 +437,17 @@ class HillClimb:
             c[j] += 1; best = tr[j]
         return c / c.sum()
     def apply(s, P, w): return P @ w
+class LogitStack:
+    """Level-2 logistic regression on logit(p): can also give negative weights."""
+    def fit(s, P, yy):
+        return LogisticRegression(C=1.0, max_iter=1000).fit(logit(np.clip(P, 1e-6, 1 - 1e-6)), yy)
+    def apply(s, P, m): return m.predict_proba(logit(np.clip(P, 1e-6, 1 - 1e-6)))[:, 1]
 
 CANDS = {"rank_mean": (Mean(), "rank"), "raw_nelder_mead": (NelderMead(), "raw"),
-         "rank_nelder_mead": (NelderMead(), "rank"), "rank_hill_climb": (HillClimb(), "rank")}
-SLOT1_METHODS = ["raw_nelder_mead", "rank_nelder_mead", "rank_hill_climb"]
-SLOT2_METHODS = ["rank_mean", "rank_nelder_mead", "rank_hill_climb"]
+         "rank_nelder_mead": (NelderMead(), "rank"), "rank_hill_climb": (HillClimb(), "rank"),
+         "logit_stack": (LogitStack(), "raw")}
+SLOT1_METHODS = ["raw_nelder_mead", "rank_nelder_mead", "rank_hill_climb", "logit_stack"]
+SLOT2_METHODS = ["rank_mean"]
 rk = lambda M: np.column_stack([rankdata(M[:, j]) / len(M) for j in range(M.shape[1])])
 per_fold = lambda p: float(np.mean([auc(y[folds == k], p[folds == k]) for k in range(ENS_SPLITS)]))
 
@@ -413,15 +480,17 @@ def blend(names, methods, out_name):
           f"gain {res[best] - singles[bs]:+.6f})")
     return write_submission(np.clip(final, 0, 1), f"{out_name}_{best}"), best, res[best]
 
-slot1 = blend(GBDT_MODELS, SLOT1_METHODS, "final1_gbdt_trio")
-slot2 = blend(GBDT_MODELS + NN_MODELS, SLOT2_METHODS, "final2_full_hybrid_rank")
-print(f"\nSLOT 1 (safe GBDT trio)       {slot1[1]:<18s} honest CV {slot1[2]:.6f}  -> {slot1[0]}")
-print(f"SLOT 2 (full hybrid, ranked)  {slot2[1]:<18s} honest CV {slot2[2]:.6f}  -> {slot2[0]}")
+slot1 = blend(MODELS, SLOT1_METHODS, "final1_all_fitted")
+slot2 = blend(MODELS, SLOT2_METHODS, "final2_all_rank_mean")
+s1 = pd.read_csv(slot1[0])[TARGET]; s2 = pd.read_csv(slot2[0])[TARGET]
+print(f"\nSLOT 1 (fitted weights)  {slot1[1]:<18s} honest CV {slot1[2]:.6f}  -> {slot1[0]}")
+print(f"SLOT 2 (rank mean)       {slot2[1]:<18s} honest CV {slot2[2]:.6f}  -> {slot2[0]}")
+print(f"spearman slot1 vs slot2: {s1.corr(s2, method='spearman'):.5f}  (1.00000 = same AUC, slot wasted)")
 display(pd.DataFrame(LOG))
 
-# %% CELL 12 — download both final submissions (or submit with the Kaggle API)
+# %% CELL 13 — download both final submissions (or submit with the Kaggle API)
 from google.colab import files
 for p in (slot1[0], slot2[0]): files.download(p)
-# !kaggle competitions submit -c playground-series-s6e12 -f {slot1[0]} -m "slot1 GBDT trio {slot1[1]}"
-# !kaggle competitions submit -c playground-series-s6e12 -f {slot2[0]} -m "slot2 full hybrid {slot2[1]}"
+# !kaggle competitions submit -c playground-series-s6e12 -f {slot1[0]} -m "slot1 all models {slot1[1]}"
+# !kaggle competitions submit -c playground-series-s6e12 -f {slot2[0]} -m "slot2 rank mean"
 # Then on Kaggle: Submissions -> select these two as your final submissions.

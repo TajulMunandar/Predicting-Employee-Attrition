@@ -10,13 +10,13 @@ import config as C
 from runner import FoldData, base_parser, run_cv
 
 
-def make_params(seed: int, lr: float) -> dict:
+def make_params(seed: int, lr: float, depth: int = 7) -> dict:
     return {
         "objective": "binary:logistic",
         "eval_metric": "auc",
         "tree_method": "hist",
         "learning_rate": lr,
-        "max_depth": 7,
+        "max_depth": depth,
         "min_child_weight": 10,
         "subsample": 0.8,
         "colsample_bytree": 0.7,
@@ -34,6 +34,7 @@ def make_params(seed: int, lr: float) -> dict:
 def main():
     p = base_parser("xgb")
     p.add_argument("--lr", type=float, default=0.05)
+    p.add_argument("--depth", type=int, default=7)
     p.add_argument("--rounds", type=int, default=20000)
     p.add_argument("--early-stop", type=int, default=200)
     args = p.parse_args()
@@ -43,7 +44,7 @@ def main():
         dva = xgb.DMatrix(fd.X_va, fd.y_va, enable_categorical=True)
         dte = xgb.DMatrix(fd.X_te, enable_categorical=True)
         bst = xgb.train(
-            make_params(fd.seed, args.lr), dtr,
+            make_params(fd.seed, args.lr, args.depth), dtr,
             num_boost_round=200 if fd.smoke else args.rounds,
             evals=[(dva, "val")], early_stopping_rounds=args.early_stop, verbose_eval=False,
         )
@@ -51,7 +52,7 @@ def main():
         return (bst.predict(dva, iteration_range=rng), bst.predict(dte, iteration_range=rng),
                 f"best_iter={bst.best_iteration}")
 
-    run_cv(args, fit_predict, f"{args.name} (lr={args.lr})")
+    run_cv(args, fit_predict, f"{args.name} (lr={args.lr},d={args.depth})")
 
 
 if __name__ == "__main__":
