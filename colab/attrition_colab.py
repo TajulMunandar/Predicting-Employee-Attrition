@@ -336,70 +336,92 @@ def mlp_fit(X_tr, y_tr, X_va, y_va, X_te, cats, seed, epochs=15, bs=2048, lr=2e-
 
 run_cv("mlp", mlp_fit)
 
-# %% CELL 11 — Ensemble: raw vs rank blending, Nelder-Mead / hill climbing / logit stacking
-# Each fitted blender is scored by outer CV on the shared folds (no in-sample optimism).
-MODELS = ["lgbm", "catboost", "xgb", "mlp"]
+# %% CELL 11 — Ensemble: 2 final submission slots (Kaggle lets you select 2)
+#   SLOT 1  safe GBDT trio (LGBM + CatBoost + XGB), OOF-optimised weights
+#   SLOT 2  full hybrid (GBDT trio + MLP), rank averaging
+# Every candidate is scored by honest outer CV on the shared folds (fit weights on K-1
+# folds of OOF, score the held-out fold); the winner is refit on all OOF rows.
+GBDT_MODELS = ["lgbm", "catboost", "xgb"]
+NN_MODELS = ["mlp"]
 ENS_SPLITS = N_SPLITS  # must match the folds used to train the models
+folds = get_folds(ENS_SPLITS)
+
+def fast_auc(yy, s):
+    """Mann-Whitney AUC via one argsort; used inside the optimisers only."""
+    r = np.empty(len(s)); r[np.argsort(s, kind="stable")] = np.arange(1, len(s) + 1)
+    pos = yy == 1; n_pos = float(pos.sum())
+    return float((r[pos].sum() - n_pos * (n_pos + 1) / 2) / (n_pos * (len(yy) - n_pos)))
 
 def _norm(w):
     w = np.abs(w); return w / w.sum() if w.sum() > 0 else np.full_like(w, 1 / len(w))
 
 class Mean:
-    def fit(s, P, y): return None
+    def fit(s, P, yy): return None
     def apply(s, P, w): return P.mean(1)
 class NelderMead:
-    def fit(s, P, y):
+    def fit(s, P, yy):
         m = P.shape[1]
-        r = minimize(lambda w: -auc(y, P @ _norm(w)), np.full(m, 1 / m), method="Nelder-Mead",
-                     options={"maxiter": 60 * m, "xatol": 1e-4, "fatol": 1e-7})
+        r = minimize(lambda w: -fast_auc(yy, P @ _norm(w)), np.full(m, 1 / m), method="Nelder-Mead",
+                     options={"maxiter": 25 * m, "xatol": 1e-3, "fatol": 1e-6})
         return _norm(r.x)
     def apply(s, P, w): return P @ w
 class HillClimb:
-    def fit(s, P, y, steps=40):
-        m = P.shape[1]; c = np.zeros(m); c[np.argmax([auc(y, P[:, j]) for j in range(m)])] = 1
-        best = auc(y, P @ (c / c.sum()))
+    def fit(s, P, yy, steps=25):
+        m = P.shape[1]; c = np.zeros(m); c[np.argmax([fast_auc(yy, P[:, j]) for j in range(m)])] = 1
+        best = fast_auc(yy, P @ (c / c.sum()))
         for _ in range(steps):
-            tr = [auc(y, P @ ((c + np.eye(m)[j]) / (c.sum() + 1))) for j in range(m)]
+            tr = [fast_auc(yy, P @ ((c + np.eye(m)[j]) / (c.sum() + 1))) for j in range(m)]
             j = int(np.argmax(tr))
             if tr[j] <= best + 1e-7: break
             c[j] += 1; best = tr[j]
         return c / c.sum()
     def apply(s, P, w): return P @ w
-class LogitStack:
-    def fit(s, P, y): return LogisticRegression(max_iter=1000).fit(logit(np.clip(P, 1e-6, 1 - 1e-6)), y)
-    def apply(s, P, m): return m.predict_proba(logit(np.clip(P, 1e-6, 1 - 1e-6)))[:, 1]
 
-oof_raw = np.column_stack([np.load(f"{OOF_DIR}/{n}_oof.npy").astype(np.float64) for n in MODELS])
-tst_raw = np.column_stack([np.load(f"{OOF_DIR}/{n}_test.npy").astype(np.float64) for n in MODELS])
+CANDS = {"rank_mean": (Mean(), "rank"), "raw_nelder_mead": (NelderMead(), "raw"),
+         "rank_nelder_mead": (NelderMead(), "rank"), "rank_hill_climb": (HillClimb(), "rank")}
+SLOT1_METHODS = ["raw_nelder_mead", "rank_nelder_mead", "rank_hill_climb"]
+SLOT2_METHODS = ["rank_mean", "rank_nelder_mead", "rank_hill_climb"]
 rk = lambda M: np.column_stack([rankdata(M[:, j]) / len(M) for j in range(M.shape[1])])
-oof_rank, tst_rank = rk(oof_raw), rk(tst_raw)
-folds = get_folds(ENS_SPLITS)
-for j, n in enumerate(MODELS): print(f"{n:<10s} OOF AUC {auc(y, oof_raw[:, j]):.6f}")
-print(pd.DataFrame(oof_rank, columns=MODELS).corr().round(4))
+per_fold = lambda p: float(np.mean([auc(y[folds == k], p[folds == k]) for k in range(ENS_SPLITS)]))
 
-cands = {"raw_mean": (Mean(), "raw"), "rank_mean": (Mean(), "rank"),
-         "raw_nelder_mead": (NelderMead(), "raw"), "rank_nelder_mead": (NelderMead(), "rank"),
-         "rank_hill_climb": (HillClimb(), "rank"), "logit_stack": (LogitStack(), "raw")}
-res = {}
-for key, (b, space) in cands.items():
-    P = oof_rank if space == "rank" else oof_raw
-    out = np.zeros(len(y))
-    for k in range(ENS_SPLITS):
-        tr, va = folds != k, folds == k
-        out[va] = b.apply(P[va], b.fit(P[tr], y[tr]))
-    res[key] = float(np.mean([auc(y[folds == k], out[folds == k]) for k in range(ENS_SPLITS)]))
-    print(f"{key:<18s} honest CV {res[key]:.6f}")
+def blend(names, methods, out_name):
+    oof_raw = np.column_stack([np.load(f"{OOF_DIR}/{n}_oof.npy").astype(np.float64) for n in names])
+    tst_raw = np.column_stack([np.load(f"{OOF_DIR}/{n}_test.npy").astype(np.float64) for n in names])
+    oof_rank, tst_rank = rk(oof_raw), rk(tst_raw)
+    print(f"\n===== {out_name}: {names}")
+    singles = {n: per_fold(oof_raw[:, j]) for j, n in enumerate(names)}
+    for n, v in singles.items(): print(f"  single {n:<10s} per-fold AUC {v:.6f}")
+    print(pd.DataFrame(oof_rank, columns=names).corr().round(4))
+    res = {}
+    for key in methods:
+        b, space = CANDS[key]
+        P = oof_rank if space == "rank" else oof_raw
+        out = np.zeros(len(y))
+        for k in range(ENS_SPLITS):
+            tr, va = folds != k, folds == k
+            out[va] = b.apply(P[va], b.fit(P[tr], y[tr]))
+        res[key] = per_fold(out)
+        print(f"  honest CV {key:<18s} {res[key]:.6f}")
+    best = max(res, key=res.get); b, space = CANDS[best]
+    P, PT = (oof_rank, tst_rank) if space == "rank" else (oof_raw, tst_raw)
+    params = b.fit(P, y)
+    final = b.apply(PT, params)
+    if space == "rank": final = rankdata(final) / len(final)
+    if isinstance(params, np.ndarray): print("  weights:", dict(zip(names, np.round(params, 3))))
+    bs = max(singles, key=singles.get)
+    print(f"  selected {best}: honest CV {res[best]:.6f} (best single {bs} {singles[bs]:.6f}, "
+          f"gain {res[best] - singles[bs]:+.6f})")
+    return write_submission(np.clip(final, 0, 1), f"{out_name}_{best}"), best, res[best]
 
-best = max(res, key=res.get); b, space = cands[best]
-P, PT = (oof_rank, tst_rank) if space == "rank" else (oof_raw, tst_raw)
-params = b.fit(P, y)
-final = b.apply(PT, params)
-if space == "rank": final = rankdata(final) / len(final)
-print("selected:", best, "weights:", np.round(params, 3) if isinstance(params, np.ndarray) else "-")
-path = write_submission(np.clip(final, 0, 1), f"ensemble_{best}")
+slot1 = blend(GBDT_MODELS, SLOT1_METHODS, "final1_gbdt_trio")
+slot2 = blend(GBDT_MODELS + NN_MODELS, SLOT2_METHODS, "final2_full_hybrid_rank")
+print(f"\nSLOT 1 (safe GBDT trio)       {slot1[1]:<18s} honest CV {slot1[2]:.6f}  -> {slot1[0]}")
+print(f"SLOT 2 (full hybrid, ranked)  {slot2[1]:<18s} honest CV {slot2[2]:.6f}  -> {slot2[0]}")
 display(pd.DataFrame(LOG))
 
-# %% CELL 12 — download submission (or submit with the Kaggle API)
+# %% CELL 12 — download both final submissions (or submit with the Kaggle API)
 from google.colab import files
-files.download(path)
-# !kaggle competitions submit -c playground-series-s6e12 -f {path} -m "ensemble {best}"
+for p in (slot1[0], slot2[0]): files.download(p)
+# !kaggle competitions submit -c playground-series-s6e12 -f {slot1[0]} -m "slot1 GBDT trio {slot1[1]}"
+# !kaggle competitions submit -c playground-series-s6e12 -f {slot2[0]} -m "slot2 full hybrid {slot2[1]}"
+# Then on Kaggle: Submissions -> select these two as your final submissions.

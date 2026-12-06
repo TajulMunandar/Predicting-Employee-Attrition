@@ -10,7 +10,8 @@ Every fitted method is scored honestly with outer CV over the shared fold split
 (fit on K-1 folds of OOF predictions, score the held-out fold). The method with the
 best honest score is refit on the full OOF matrix and applied to the test arrays.
 
-    python src/ensemble.py --models lgbm,catboost,xgb,mlp --n-splits 10
+    python src/ensemble.py                                   # 2 final slots (10-fold artifacts)
+    python src/ensemble.py --mode custom --models a,b --n-splits 5
 """
 from __future__ import annotations
 
@@ -48,6 +49,17 @@ def to_rank(M):
     return np.column_stack([rankdata(M[:, j]) / len(M) for j in range(M.shape[1])])
 
 
+def fast_auc(y, s) -> float:
+    """Mann-Whitney AUC from one argsort (~5x faster than roc_auc_score). Ties are broken
+    by order, which is negligible for continuous blends; used only inside optimisers."""
+    order = np.argsort(s, kind="stable")
+    ranks = np.empty(len(s))
+    ranks[order] = np.arange(1, len(s) + 1)
+    pos = y == 1
+    n_pos = float(pos.sum())  # float: Windows numpy sums bools as int32 (overflow)
+    return float((ranks[pos].sum() - n_pos * (n_pos + 1) / 2) / (n_pos * (len(y) - n_pos)))
+
+
 # --------------------------------------------------------------------------- blenders
 # each blender: fit(P, y) -> params ; apply(P, params) -> scores
 def _norm(w):
@@ -66,8 +78,8 @@ class Mean:
 class NelderMead:
     def fit(self, P, y):
         m = P.shape[1]
-        res = minimize(lambda w: -auc(y, P @ _norm(w)), np.full(m, 1 / m), method="Nelder-Mead",
-                       options={"maxiter": 60 * m, "xatol": 1e-4, "fatol": 1e-7})
+        res = minimize(lambda w: -fast_auc(y, P @ _norm(w)), np.full(m, 1 / m), method="Nelder-Mead",
+                       options={"maxiter": 25 * m, "xatol": 1e-3, "fatol": 1e-6})
         return _norm(res.x)
 
     def apply(self, P, w):
@@ -75,20 +87,20 @@ class NelderMead:
 
 
 class HillClimb:
-    def __init__(self, max_steps=40):
+    def __init__(self, max_steps=25):
         self.max_steps = max_steps
 
     def fit(self, P, y):
         m = P.shape[1]
         counts = np.zeros(m)
-        counts[int(np.argmax([auc(y, P[:, j]) for j in range(m)]))] = 1
-        best = auc(y, P @ (counts / counts.sum()))
+        counts[int(np.argmax([fast_auc(y, P[:, j]) for j in range(m)]))] = 1
+        best = fast_auc(y, P @ (counts / counts.sum()))
         for _ in range(self.max_steps):
             trials = []
             for j in range(m):
                 c = counts.copy()
                 c[j] += 1
-                trials.append(auc(y, P @ (c / c.sum())))
+                trials.append(fast_auc(y, P @ (c / c.sum())))
             j = int(np.argmax(trials))
             if trials[j] <= best + 1e-7:
                 break
@@ -119,65 +131,92 @@ def honest_cv(blender, P, y, folds):
 
 
 # --------------------------------------------------------------------------- main
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--models", default="", help="comma-separated artifact names (default: all in oof/)")
-    ap.add_argument("--exclude", default="", help="comma-separated names to drop")
-    ap.add_argument("--n-splits", type=int, default=C.N_SPLITS_FINAL, help="fold split used for honest CV")
-    ap.add_argument("--name", default="ensemble")
-    args = ap.parse_args()
+CANDIDATES = {
+    "raw_mean": (Mean(), "raw"),
+    "rank_mean": (Mean(), "rank"),
+    "raw_nelder_mead": (NelderMead(), "raw"),
+    "rank_nelder_mead": (NelderMead(), "rank"),
+    "rank_hill_climb": (HillClimb(), "rank"),
+    "logit_stack": (LogitStack(), "raw"),
+}
+# Final-submission slots (Kaggle lets you pick 2):
+#   slot 1  safe GBDT trio, OOF-optimised weights
+#   slot 2  full hybrid (GBDT + MLP), rank averaging
+SLOT1_METHODS = ["raw_nelder_mead", "rank_nelder_mead", "rank_hill_climb"]
+SLOT2_METHODS = ["rank_mean", "rank_nelder_mead", "rank_hill_climb"]
 
-    names = [n for n in args.models.split(",") if n] or discover_models()
-    names = [n for n in names if n not in set(args.exclude.split(","))]
-    assert names, "no model artifacts found in oof/"
 
-    _, _, y, test_ids = load_data()
-    folds = get_folds(y, args.n_splits)
+def blend(names, methods, y, folds, test_ids, out_name):
+    """Score `methods` by honest outer CV, refit the best on full OOF, write a submission."""
+    n_splits = int(folds.max()) + 1
     oof_raw, test_raw = load_matrix(names)
     oof_rank, test_rank = to_rank(oof_raw), to_rank(test_raw)
+    per_fold = lambda p: float(np.mean([auc(y[folds == k], p[folds == k]) for k in range(n_splits)]))
 
-    print("individual OOF AUC (mean of per-fold AUC in brackets):")
-    for j, n in enumerate(names):
-        pf = np.mean([auc(y[folds == k], oof_raw[folds == k, j]) for k in range(args.n_splits)])
-        print(f"  {n:<24s} {auc(y, oof_raw[:, j]):.6f}  [{pf:.6f}]")
-    print("OOF correlation (Spearman):")
+    print(f"\n===== {out_name}: {names}")
+    singles = {n: per_fold(oof_raw[:, j]) for j, n in enumerate(names)}
+    for n in names:
+        print(f"  single {n:<20s} OOF {auc(y, oof_raw[:, names.index(n)]):.6f}  [per-fold {singles[n]:.6f}]")
+    print("  Spearman correlation of OOF:")
     print(pd.DataFrame(oof_rank, columns=names).corr().round(4).to_string())
-
-    candidates = {
-        "raw_mean": (Mean(), "raw"),
-        "rank_mean": (Mean(), "rank"),
-        "raw_nelder_mead": (NelderMead(), "raw"),
-        "rank_nelder_mead": (NelderMead(), "rank"),
-        "rank_hill_climb": (HillClimb(), "rank"),
-        "logit_stack": (LogitStack(), "raw"),
-    }
     if len(names) == 1:
-        candidates = {"raw_mean": candidates["raw_mean"]}
+        methods = ["raw_mean"]
 
     results = {}
-    print("\nhonest outer-CV score (mean per-fold AUC):")
-    for key, (blender, space) in candidates.items():
-        P = oof_rank if space == "rank" else oof_raw
-        results[key] = honest_cv(blender, P, y, folds)
-        print(f"  {key:<18s} {results[key]:.6f}")
+    for key in methods:
+        blender, space = CANDIDATES[key]
+        results[key] = honest_cv(blender, oof_rank if space == "rank" else oof_raw, y, folds)
+        print(f"  honest CV {key:<18s} {results[key]:.6f}")
 
     best_key = max(results, key=results.get)
-    blender, space = candidates[best_key]
+    blender, space = CANDIDATES[best_key]
     P_oof, P_test = (oof_rank, test_rank) if space == "rank" else (oof_raw, test_raw)
     params = blender.fit(P_oof, y)
     if isinstance(params, np.ndarray):
-        print(f"\nweights ({best_key}): " + ", ".join(f"{n}={w:.3f}" for n, w in zip(names, params)))
-    full_oof_auc = auc(y, blender.apply(P_oof, params))
+        print("  weights: " + ", ".join(f"{n}={w:.3f}" for n, w in zip(names, params)))
     final = blender.apply(P_test, params)
-    if space == "rank":  # keep submission inside [0, 1]
+    if space == "rank":  # rank blends -> percentile so the file stays in [0, 1]
         final = rankdata(final) / len(final)
-    print(f"selected: {best_key}  honest CV={results[best_key]:.6f}  in-sample OOF={full_oof_auc:.6f}")
+    best_single = max(singles, key=singles.get)
+    print(f"  selected {best_key}: honest CV {results[best_key]:.6f} "
+          f"(best single {best_single} {singles[best_single]:.6f}, "
+          f"gain {results[best_key] - singles[best_single]:+.6f})")
 
-    write_submission(test_ids, np.clip(final, 0, 1), f"{args.name}_{best_key}")
+    path = write_submission(test_ids, np.clip(final, 0, 1), f"{out_name}_{best_key}")
     with open(C.EXPERIMENTS_LOG, "a", encoding="utf-8") as f:
-        f.write(f"\n**Ensemble** `{','.join(names)}` ({args.n_splits}-fold honest CV): "
+        f.write(f"\n**{out_name}** `{','.join(names)}` ({n_splits}-fold honest CV, mean per-fold AUC): "
                 + ", ".join(f"{k}={v:.6f}" for k, v in results.items())
-                + f" -> selected **{best_key}**\n")
+                + f" -> **{best_key}** (best single {best_single}={singles[best_single]:.6f}) -> `{path.name}`\n")
+    return best_key, results[best_key]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--mode", choices=["slots", "custom"], default="slots",
+                    help="slots: write the two final submissions; custom: blend --models with every method")
+    ap.add_argument("--gbdt", default="lgbm,catboost,xgb", help="slot-1 models (and slot-2 GBDT part)")
+    ap.add_argument("--nn", default="mlp", help="neural models added in slot 2")
+    ap.add_argument("--models", default="", help="custom mode: names (default: all in oof/)")
+    ap.add_argument("--exclude", default="", help="custom mode: names to drop")
+    ap.add_argument("--n-splits", type=int, default=C.N_SPLITS_FINAL, help="fold split the models were trained on")
+    ap.add_argument("--name", default="ensemble")
+    args = ap.parse_args()
+
+    _, _, y, test_ids = load_data()
+    folds = get_folds(y, args.n_splits)
+    split = lambda s: [n for n in s.split(",") if n]
+
+    if args.mode == "slots":
+        gbdt, nn = split(args.gbdt), split(args.nn)
+        s1 = blend(gbdt, SLOT1_METHODS, y, folds, test_ids, "final1_gbdt_trio")
+        s2 = blend(gbdt + nn, SLOT2_METHODS, y, folds, test_ids, "final2_full_hybrid_rank")
+        print(f"\nSLOT 1 (safe, GBDT trio)      {s1[0]:<18s} honest CV {s1[1]:.6f}")
+        print(f"SLOT 2 (full hybrid, ranked)  {s2[0]:<18s} honest CV {s2[1]:.6f}")
+    else:
+        names = split(args.models) or discover_models()
+        names = [n for n in names if n not in set(split(args.exclude))]
+        assert names, "no model artifacts found in oof/"
+        blend(names, list(CANDIDATES), y, folds, test_ids, args.name)
 
 
 if __name__ == "__main__":
